@@ -5,28 +5,15 @@ const dotenv = require("dotenv");
 const jwt = require("jsonwebtoken");
 const { Server } = require("socket.io");
 
-// ======================
-// CONFIGURATION
-// ======================
-
 dotenv.config();
 
-// ======================
-// DATABASE
-// ======================
-
 const db = require("./config/db");
-
-// ======================
-// ROUTES
-// ======================
 
 const authRoutes = require("./routes/authRoutes");
 const locationRoutes = require("./routes/locationRoutes");
 const districtRoutes = require("./routes/districtRoutes");
 const stopRoutes = require("./routes/stopRoutes");
 const ticketRoutes = require("./routes/ticketRoutes");
-
 const passengerRoutes = require("./routes/passengerRoutes");
 const busRoutes = require("./routes/busRoutes");
 const driverRoutes = require("./routes/driverRoutes");
@@ -36,16 +23,8 @@ const revenueRoutes = require("./routes/revenueRoutes");
 const dashboardRoutes = require("./routes/dashboardRoutes");
 const settingsRoutes = require("./routes/settingsRoutes");
 
-// ======================
-// EXPRESS APP / HTTP
-// ======================
-
 const app = express();
 const server = http.createServer(app);
-
-// ======================
-// SOCKET.IO
-// ======================
 
 const io = new Server(server, {
   cors: {
@@ -54,7 +33,8 @@ const io = new Server(server, {
   }
 });
 
-// Authenticate every socket using the JWT saved by the Flutter app.
+// Require a valid login token for every socket connection.
+// Individual events enforce their own role permissions.
 io.use((socket, next) => {
   try {
     const token = socket.handshake.auth?.token;
@@ -63,8 +43,8 @@ io.use((socket, next) => {
     }
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    if (!decoded.id || decoded.role !== "DRIVER") {
-      return next(new Error("Driver access only"));
+    if (!decoded.id || !["ADMIN", "PASSENGER", "DRIVER", "CONDUCTOR"].includes(decoded.role)) {
+      return next(new Error("Invalid account permissions"));
     }
 
     socket.user = decoded;
@@ -74,17 +54,9 @@ io.use((socket, next) => {
   }
 });
 
-// ======================
-// MIDDLEWARE
-// ======================
-
 app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
-
-// ======================
-// DATABASE CONNECTION
-// ======================
 
 db.getConnection()
   .then((connection) => {
@@ -95,10 +67,6 @@ db.getConnection()
     console.log("❌ Database Connection Failed");
     console.error(err);
   });
-
-// ======================
-// API ROUTES
-// ======================
 
 app.use("/api/auth", authRoutes);
 app.use("/api/location", locationRoutes);
@@ -114,10 +82,6 @@ app.use("/api/revenue", revenueRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/settings", settingsRoutes);
 
-// ======================
-// ROOT ROUTE
-// ======================
-
 app.get("/", (req, res) => {
   res.status(200).json({
     success: true,
@@ -126,15 +90,18 @@ app.get("/", (req, res) => {
   });
 });
 
-// ======================
-// SOCKET.IO EVENTS
-// ======================
-
 io.on("connection", (socket) => {
-  console.log(`🟢 Authenticated driver connected: ${socket.user.id}`);
+  console.log(`🟢 Authenticated ${socket.user.role} connected: ${socket.user.id}`);
 
   socket.on("bus-location-update", async (data = {}) => {
     try {
+      if (socket.user.role !== "DRIVER") {
+        socket.emit("location-update-error", {
+          message: "Only drivers can submit bus locations"
+        });
+        return;
+      }
+
       const busId = Number(data.busId);
       const latitude = Number(data.latitude);
       const longitude = Number(data.longitude);
@@ -152,7 +119,6 @@ io.on("connection", (socket) => {
         return;
       }
 
-      // A driver may only publish GPS for a bus assigned to their account.
       const [buses] = await db.query(
         "SELECT id FROM buses WHERE id = ? AND driver_id = ? AND status = 'ACTIVE' LIMIT 1",
         [busId, socket.user.id]
@@ -192,27 +158,25 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Other event contracts are retained for existing app screens.
   socket.on("send-announcement", (data) => {
+    if (socket.user.role !== "ADMIN") return;
     io.emit("receive-announcement", data);
   });
 
   socket.on("new-complaint", (data) => {
+    if (socket.user.role !== "PASSENGER") return;
     io.emit("complaint-alert", data);
   });
 
   socket.on("ticket-booked", (data) => {
+    if (!["PASSENGER", "CONDUCTOR"].includes(socket.user.role)) return;
     io.emit("ticket-update", data);
   });
 
   socket.on("disconnect", () => {
-    console.log(`🔴 Driver disconnected: ${socket.user.id}`);
+    console.log(`🔴 ${socket.user.role} disconnected: ${socket.user.id}`);
   });
 });
-
-// ======================
-// ERROR HANDLER
-// ======================
 
 app.use((err, req, res, next) => {
   console.error(err);
@@ -221,10 +185,6 @@ app.use((err, req, res, next) => {
     message: "Internal Server Error"
   });
 });
-
-// ======================
-// START SERVER
-// ======================
 
 const PORT = process.env.PORT || 5000;
 
