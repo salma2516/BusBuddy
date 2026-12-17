@@ -4,7 +4,7 @@ const router = express.Router();
 const busController =
 require("../controllers/busController");
 
-router.get("/", busController.getBuses);
+router.get("/assigned", verifyToken, authorizeRoles("DRIVER"), busController.getAssignedBuses);\n\nrouter.get("/", busController.getBuses);
 
 router.post(
   "/add",
