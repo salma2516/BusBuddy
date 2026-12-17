@@ -60,7 +60,20 @@ exports.updateLocation = async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message: "Provide a valid bus_id, latitude, longitude and non-negative speed"
+        message: "Provide valid GPS coordinates and non-negative speed"
+      });
+    }
+
+    // Never trust a client-supplied bus ID without checking assignment.
+    const [buses] = await db.query(
+      "SELECT id FROM buses WHERE id = ? AND driver_id = ? AND status = 'ACTIVE' LIMIT 1",
+      [parsedBusId, req.user.id]
+    );
+
+    if (buses.length === 0) {
+      return res.status(403).json({
+        success: false,
+        message: "This bus is not assigned to your driver account"
       });
     }
 
