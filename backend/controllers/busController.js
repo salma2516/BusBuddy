@@ -285,3 +285,26 @@ exports.deleteBus = async (req, res) => {
   }
 
 };
+
+// ==========================================
+// GET BUSES ASSIGNED TO AUTHENTICATED DRIVER
+// ==========================================
+exports.getAssignedBuses = async (req, res) => {
+  try {
+    const [rows] = await db.query(
+      `SELECT id, bus_number, bus_name, capacity, status
+       FROM buses
+       WHERE driver_id = ? AND status = 'ACTIVE'
+       ORDER BY id ASC`,
+      [req.user.id]
+    );
+
+    return res.status(200).json({ success: true, buses: rows });
+  } catch (error) {
+    console.error("GET ASSIGNED BUSES ERROR:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to retrieve assigned buses"
+    });
+  }
+};
