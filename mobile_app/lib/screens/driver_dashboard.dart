@@ -32,7 +32,15 @@ class _DriverDashboardState extends State<DriverDashboard> {
   bool _isConnecting = true;
   bool _isSharing = false;
 
-  Map<String, dynamic>? get _selectedBus {\n    for (final bus in _assignedBuses) {\n      if (int.tryParse(bus['id'].toString()) == _selectedBusId) return bus;\n    }\n    return null;\n  }\n\n  @override\n  void initState() {
+  Map<String, dynamic>? get _selectedBus {
+    for (final bus in _assignedBuses) {
+      if (int.tryParse(bus['id'].toString()) == _selectedBusId) return bus;
+    }
+    return null;
+  }
+
+  @override
+  void initState() {
     super.initState();
     _initializeDriver();
   }
