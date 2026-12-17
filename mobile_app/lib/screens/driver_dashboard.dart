@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:http/http.dart' as http;
 import 'package:geolocator/geolocator.dart';
-import 'package:socket_io_client/socket_io_client.dart' as IO;
 
+import '../services/auth_service.dart';
+import '../services/location_service.dart';
+import '../services/socket_service.dart';
 import 'live_tracking_screen.dart';
 
 class DriverDashboard extends StatefulWidget {
@@ -16,184 +19,184 @@ class DriverDashboard extends StatefulWidget {
 
 class _DriverDashboardState extends State<DriverDashboard> {
   static const String serverUrl = 'http://10.131.101.232:5000';
-  static const FlutterSecureStorage storage = FlutterSecureStorage();
 
-  IO.Socket? socket;
-  Position? currentPosition;
-  Timer? timer;
+  final LocationService _locationService = LocationService();
+  late final SocketService _socketService =
+      SocketService(serverUrl: serverUrl);
 
-  bool isSharing = false;
-  bool isConnecting = true;
-  int selectedBusId = 1;
+  Timer? _timer;
+  Position? _currentPosition;
+  List<Map<String, dynamic>> _assignedBuses = [];
+  int? _selectedBusId;
+  bool _isLoading = true;
+  bool _isConnecting = true;
+  bool _isSharing = false;
 
   @override
   void initState() {
     super.initState();
-    connectSocket();
+    _initializeDriver();
   }
 
-  // Connect with the JWT saved during login.
-  Future<void> connectSocket() async {
-    try {
-      final token = await storage.read(key: 'token');
+  Future<void> _initializeDriver() async {
+    await _loadAssignedBuses();
+    await _connectSocket();
+  }
 
-      if (!mounted) return;
+  Future<void> _loadAssignedBuses() async {
+    try {
+      final token = await AuthService.getToken();
       if (token == null || token.isEmpty) {
-        setState(() => isConnecting = false);
-        showMessage('Please log in again. Authentication token not found.');
+        _showMessage('Login session missing. Please log in again.');
         return;
       }
 
-      final newSocket = IO.io(
-        serverUrl,
-        IO.OptionBuilder()
-            .setTransports(['websocket'])
-            .setAuth({'token': token})
-            .disableAutoConnect()
-            .enableReconnection()
-            .build(),
+      final response = await http.get(
+        Uri.parse('$serverUrl/api/buses/assigned'),
+        headers: {'Authorization': 'Bearer $token'},
       );
 
-      socket = newSocket;
-
-      newSocket.onConnect((_) {
-        debugPrint('Authenticated driver socket connected');
-        if (mounted) setState(() => isConnecting = false);
-      });
-
-      newSocket.onDisconnect((_) {
-        debugPrint('Driver socket disconnected');
-        if (mounted) setState(() => isConnecting = false);
-      });
-
-      newSocket.onConnectError((data) {
-        debugPrint('Socket connection error: $data');
-        if (mounted) {
-          setState(() => isConnecting = false);
-          showMessage('Location connection failed. Please log in again or retry.');
-        }
-      });
-
-      newSocket.on('location-update-error', (data) {
-        final message = data is Map
-            ? data['message']?.toString() ?? 'Location update rejected'
-            : 'Location update rejected';
-        showMessage(message);
-      });
-
-      newSocket.connect();
-    } catch (e) {
-      debugPrint('Socket setup error: $e');
-      if (mounted) {
-        setState(() => isConnecting = false);
-        showMessage('Unable to initialize live tracking.');
+      if (response.statusCode != 200) {
+        final body = jsonDecode(response.body);
+        _showMessage(body['message']?.toString() ??
+            'Unable to load your assigned buses.');
+        return;
       }
+
+      final body = jsonDecode(response.body);
+      final buses = (body['buses'] as List<dynamic>? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .toList();
+
+      if (!mounted) return;
+      setState(() {
+        _assignedBuses = buses;
+        _selectedBusId = buses.isNotEmpty
+            ? int.tryParse(buses.first['id'].toString())
+            : null;
+      });
+
+      if (buses.isEmpty) {
+        _showMessage('No active bus is assigned to your account.');
+      }
+    } catch (error) {
+      debugPrint('Assigned bus loading error: $error');
+      _showMessage('Could not connect to the BusBuddy server.');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
-  Future<bool> requestPermission() async {
-    final serviceEnabled = await Geolocator.isLocationServiceEnabled();
+  Future<void> _connectSocket() async {
+    try {
+      final token = await AuthService.getToken();
+      if (token == null || token.isEmpty) {
+        if (mounted) setState(() => _isConnecting = false);
+        return;
+      }
 
-    if (!serviceEnabled) {
-      showMessage('Please enable GPS on your device.');
-      return false;
+      _socketService.connect(
+        token: token,
+        onConnected: () {
+          if (mounted) setState(() => _isConnecting = false);
+        },
+        onConnectionError: (error) {
+          debugPrint('Socket connection error: $error');
+          if (mounted) {
+            setState(() => _isConnecting = false);
+            _showMessage('Secure live connection failed. Check server and login.');
+          }
+        },
+        onLocationError: (data) {
+          final message = data is Map
+              ? data['message']?.toString() ?? 'Location update rejected.'
+              : 'Location update rejected.';
+          _showMessage(message);
+        },
+      );
+    } catch (error) {
+      debugPrint('Socket setup error: $error');
+      if (mounted) setState(() => _isConnecting = false);
     }
-
-    LocationPermission permission = await Geolocator.checkPermission();
-
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
-
-    if (permission == LocationPermission.denied ||
-        permission == LocationPermission.deniedForever) {
-      showMessage('Location permission is required.');
-      return false;
-    }
-
-    return true;
   }
 
-  Future<void> startSharing() async {
-    if (isSharing) return;
+  Future<void> _startSharing() async {
+    if (_isSharing || _selectedBusId == null) return;
 
-    final allowed = await requestPermission();
-    if (!allowed || !mounted) return;
-
-    if (socket == null || !socket!.connected) {
-      showMessage('Secure location connection is not ready. Please wait or retry.');
+    final allowed = await _locationService.ensurePermission();
+    if (!allowed) {
+      _showMessage('Enable GPS and grant location permission to continue.');
       return;
     }
 
-    setState(() => isSharing = true);
-    await sendLocation();
+    if (!_socketService.isConnected) {
+      _showMessage('Secure location connection is not ready. Please retry.');
+      return;
+    }
 
-    timer = Timer.periodic(
+    setState(() => _isSharing = true);
+    await _sendLocation();
+    _timer = Timer.periodic(
       const Duration(seconds: 5),
-      (_) => sendLocation(),
+      (_) => _sendLocation(),
     );
   }
 
-  Future<void> sendLocation() async {
+  Future<void> _sendLocation() async {
     try {
-      currentPosition = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-        ),
+      final busId = _selectedBusId;
+      if (busId == null) return;
+
+      final position = await _locationService.getCurrentPosition();
+      _currentPosition = position;
+
+      _socketService.sendLocation(
+        busId: busId,
+        latitude: position.latitude,
+        longitude: position.longitude,
+        speed: position.speed < 0 ? 0 : position.speed,
       );
 
-      final activeSocket = socket;
-      if (activeSocket == null || !activeSocket.connected) {
-        debugPrint('Authenticated socket is disconnected; location not sent.');
-        return;
-      }
-
-      activeSocket.emit('bus-location-update', {
-        'busId': selectedBusId,
-        'latitude': currentPosition!.latitude,
-        'longitude': currentPosition!.longitude,
-        'speed': currentPosition!.speed,
-      });
-
       if (mounted) setState(() {});
-      debugPrint('Location submitted for assigned bus $selectedBusId');
-    } catch (e) {
-      debugPrint('Location update error: $e');
+    } catch (error) {
+      debugPrint('GPS update error: $error');
+      if (mounted) _showMessage('Unable to obtain or send GPS location.');
     }
   }
 
-  void stopSharing() {
-    timer?.cancel();
-    timer = null;
-
-    if (mounted) setState(() => isSharing = false);
+  void _stopSharing() {
+    _timer?.cancel();
+    _timer = null;
+    if (mounted) setState(() => _isSharing = false);
   }
 
-  void openBusTracking() {
-    Navigator.push(
-      context,
-      MaterialPageRoute(
-        builder: (context) => const LiveTrackingScreen(),
-      ),
-    );
-  }
-
-  void showMessage(String message) {
+  void _showMessage(String message) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
   }
 
+  void _openBusTracking() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => const LiveTrackingScreen()),
+    );
+  }
+
   @override
   void dispose() {
-    timer?.cancel();
-    socket?.dispose();
+    _timer?.cancel();
+    _socketService.disconnect();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final selectedBus = _assignedBuses.where(
+      (bus) => int.tryParse(bus['id'].toString()) == _selectedBusId,
+    ).firstOrNull;
+
     return Scaffold(
       backgroundColor: Colors.grey.shade100,
       appBar: AppBar(
@@ -201,171 +204,165 @@ class _DriverDashboardState extends State<DriverDashboard> {
         backgroundColor: Colors.deepPurple,
         foregroundColor: Colors.white,
       ),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Container(
-              width: double.infinity,
+      body: _isLoading
+          ? const Center(child: CircularProgressIndicator())
+          : SingleChildScrollView(
               padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                gradient: const LinearGradient(
-                  colors: [Colors.deepPurple, Colors.purple],
-                ),
-                borderRadius: BorderRadius.circular(20),
-              ),
               child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  const Text(
-                    'BusBuddy Driver',
-                    style: TextStyle(
+                  Container(
+                    padding: const EdgeInsets.all(20),
+                    decoration: BoxDecoration(
+                      gradient: const LinearGradient(
+                        colors: [Colors.deepPurple, Colors.purple],
+                      ),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'BusBuddy Driver',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 24,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          selectedBus == null
+                              ? 'No assigned bus'
+                              : '${selectedBus['bus_number']} - ${selectedBus['bus_name']}',
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 17,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          _isConnecting
+                              ? 'Connecting securely...'
+                              : _isSharing
+                                  ? 'Live Tracking Active'
+                                  : 'Tracking Stopped',
+                          style: TextStyle(
+                            color: _isSharing
+                                ? Colors.greenAccent
+                                : Colors.orangeAccent,
+                            fontSize: 16,
+                          ),
+                        ),
+                        if (_currentPosition != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            'Latitude: ${_currentPosition!.latitude.toStringAsFixed(5)}',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                          Text(
+                            'Longitude: ${_currentPosition!.longitude.toStringAsFixed(5)}',
+                            style: const TextStyle(color: Colors.white),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 15),
+                    decoration: BoxDecoration(
                       color: Colors.white,
-                      fontSize: 24,
-                      fontWeight: FontWeight.bold,
+                      borderRadius: BorderRadius.circular(15),
+                      border: Border.all(color: Colors.deepPurple),
+                    ),
+                    child: DropdownButton<int>(
+                      value: _selectedBusId,
+                      isExpanded: true,
+                      underline: const SizedBox(),
+                      hint: const Text('No assigned active buses'),
+                      items: _assignedBuses.map((bus) {
+                        final id = int.parse(bus['id'].toString());
+                        return DropdownMenuItem<int>(
+                          value: id,
+                          child: Text(
+                            '${bus['bus_number']} - ${bus['bus_name']}',
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: _isSharing
+                          ? null
+                          : (value) => setState(() => _selectedBusId = value),
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  Text(
-                    'Bus ID: $selectedBusId',
-                    style: const TextStyle(color: Colors.white, fontSize: 18),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    isConnecting
-                        ? 'Connecting securely...'
-                        : isSharing
-                            ? 'Live Tracking Active'
-                            : 'Tracking Stopped',
-                    style: TextStyle(
-                      color: isSharing ? Colors.greenAccent : Colors.orangeAccent,
-                      fontSize: 16,
+                  const SizedBox(height: 24),
+                  SizedBox(
+                    height: 55,
+                    child: ElevatedButton.icon(
+                      onPressed: _isConnecting || _selectedBusId == null
+                          ? null
+                          : _isSharing
+                              ? _stopSharing
+                              : _startSharing,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: _isSharing ? Colors.red : Colors.green,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(15),
+                        ),
+                      ),
+                      icon: Icon(_isSharing ? Icons.stop : Icons.play_arrow),
+                      label: Text(
+                        _isSharing ? 'Stop Sharing' : 'Start Sharing',
+                        style: const TextStyle(fontSize: 18),
+                      ),
                     ),
                   ),
-                  if (currentPosition != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      'Latitude: ${currentPosition!.latitude.toStringAsFixed(5)}',
-                      style: const TextStyle(color: Colors.white),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    height: 55,
+                    child: ElevatedButton.icon(
+                      onPressed: _openBusTracking,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.deepPurple,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(15),
+                        ),
+                      ),
+                      icon: const Icon(Icons.location_searching),
+                      label: const Text(
+                        'Search & Track Bus',
+                        style: TextStyle(fontSize: 18),
+                      ),
                     ),
-                    Text(
-                      'Longitude: ${currentPosition!.longitude.toStringAsFixed(5)}',
-                      style: const TextStyle(color: Colors.white),
+                  ),
+                  const SizedBox(height: 20),
+                  const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Driver Instructions',
+                            style: TextStyle(
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                          SizedBox(height: 10),
+                          Text('• Only your assigned active buses are shown.'),
+                          Text('• Enable GPS on your device.'),
+                          Text('• Tap Start Sharing to send live location.'),
+                          Text('• Location is sent every 5 seconds.'),
+                        ],
+                      ),
                     ),
-                  ],
+                  ),
                 ],
               ),
             ),
-            const SizedBox(height: 30),
-            Container(
-              padding: const EdgeInsets.all(30),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                shape: BoxShape.circle,
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.grey.withOpacity(0.3),
-                    blurRadius: 10,
-                  ),
-                ],
-              ),
-              child: Icon(
-                Icons.location_on,
-                size: 100,
-                color: isSharing ? Colors.green : Colors.red,
-              ),
-            ),
-            const SizedBox(height: 30),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 15),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(15),
-                border: Border.all(color: Colors.deepPurple),
-              ),
-              child: DropdownButton<int>(
-                value: selectedBusId,
-                isExpanded: true,
-                underline: const SizedBox(),
-                items: const [
-                  DropdownMenuItem(value: 1, child: Text('Bus 1 - Express')),
-                  DropdownMenuItem(value: 2, child: Text('Bus 2 - City Rider')),
-                  DropdownMenuItem(value: 3, child: Text('Bus 3 - Metro Link')),
-                ],
-                onChanged: isSharing || isConnecting
-                    ? null
-                    : (value) {
-                        if (value == null) return;
-                        setState(() => selectedBusId = value);
-                      },
-              ),
-            ),
-            const SizedBox(height: 25),
-            SizedBox(
-              height: 55,
-              child: ElevatedButton.icon(
-                onPressed: isConnecting
-                    ? null
-                    : isSharing
-                        ? stopSharing
-                        : startSharing,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: isSharing ? Colors.red : Colors.green,
-                  foregroundColor: Colors.white,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(15),
-                  ),
-                ),
-                icon: Icon(isSharing ? Icons.stop : Icons.play_arrow),
-                label: Text(
-                  isSharing ? 'Stop Sharing' : 'Start Sharing',
-                  style: const TextStyle(fontSize: 18),
-                ),
-              ),
-            ),
-            const SizedBox(height: 16),
-            SizedBox(
-              height: 55,
-              child: ElevatedButton.icon(
-                onPressed: openBusTracking,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.deepPurple,
-                  foregroundColor: Colors.white,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(15),
-                  ),
-                ),
-                icon: const Icon(Icons.location_searching),
-                label: const Text(
-                  'Search & Track Bus',
-                  style: TextStyle(fontSize: 18),
-                ),
-              ),
-            ),
-            const SizedBox(height: 20),
-            const Card(
-              child: Padding(
-                padding: EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Driver Instructions',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-                    ),
-                    SizedBox(height: 10),
-                    Text('• Select your assigned bus.'),
-                    Text('• Enable GPS on your device.'),
-                    Text('• Tap Start Sharing to send live location.'),
-                    Text('• Tap Search & Track Bus to open tracking.'),
-                  ],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }
