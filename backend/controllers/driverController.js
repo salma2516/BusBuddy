@@ -1,231 +1,107 @@
 const db = require("../config/db");
+const bcrypt = require("bcryptjs");
 
-// =====================================
-// GET ALL DRIVERS
-// =====================================
+const PASSWORD_ROUNDS = 12;
+const DRIVER_FIELDS = "id, name, email, phone, role, created_at";
 
 exports.getDrivers = async (req, res) => {
-
   try {
-
     const [rows] = await db.query(
-      `
-      SELECT *
-      FROM users
-      WHERE role = 'DRIVER'
-      ORDER BY id DESC
-      `
+      `SELECT ${DRIVER_FIELDS} FROM users WHERE role = 'DRIVER' ORDER BY id DESC`
     );
-
-    res.status(200).json(rows);
-
+    return res.status(200).json(rows);
   } catch (error) {
-
-    console.error(error);
-
-    res.status(500).json({
-      success: false,
-      message: "Failed to fetch drivers"
-    });
-
+    console.error("Get drivers error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch drivers." });
   }
-
 };
-
-// =====================================
-// GET DRIVER BY ID
-// =====================================
 
 exports.getDriverById = async (req, res) => {
-
   try {
-
     const [rows] = await db.query(
-      `
-      SELECT *
-      FROM users
-      WHERE id = ?
-      AND role = 'DRIVER'
-      `,
+      `SELECT ${DRIVER_FIELDS} FROM users WHERE id = ? AND role = 'DRIVER'`,
       [req.params.id]
     );
-
-    if (rows.length === 0) {
-
-      return res.status(404).json({
-        success: false,
-        message: "Driver not found"
-      });
-
+    if (!rows.length) {
+      return res.status(404).json({ success: false, message: "Driver not found." });
     }
-
-    res.status(200).json(rows[0]);
-
+    return res.status(200).json(rows[0]);
   } catch (error) {
-
-    console.error(error);
-
-    res.status(500).json({
-      success: false,
-      message: "Failed to fetch driver"
-    });
-
+    console.error("Get driver error:", error);
+    return res.status(500).json({ success: false, message: "Failed to fetch driver." });
   }
-
 };
 
-// =====================================
-// ADD DRIVER
-// =====================================
-
 exports.addDriver = async (req, res) => {
-
   try {
-
-    const {
-      name,
-      email,
-      phone,
-      password
-    } = req.body;
-
+    const { name, email, phone, password } = req.body || {};
     if (
-      !name ||
-      !email ||
-      !phone ||
-      !password
+      typeof name !== "string" || !name.trim() ||
+      typeof email !== "string" || !email.trim() ||
+      typeof phone !== "string" || !phone.trim() ||
+      typeof password !== "string" || password.length < 8
     ) {
-
       return res.status(400).json({
         success: false,
-        message: "All fields are required"
+        message: "Name, email, phone and a password of at least 8 characters are required."
       });
-
     }
 
+    const passwordHash = await bcrypt.hash(password, PASSWORD_ROUNDS);
     const [result] = await db.query(
-      `
-      INSERT INTO users
-      (
-        name,
-        email,
-        phone,
-        password,
-        role
-      )
-      VALUES
-      (
-        ?, ?, ?, ?, 'DRIVER'
-      )
-      `,
-      [
-        name,
-        email,
-        phone,
-        password
-      ]
+      "INSERT INTO users (name, email, phone, password, role) VALUES (?, ?, ?, ?, 'DRIVER')",
+      [name.trim(), email.trim().toLowerCase(), phone.trim(), passwordHash]
     );
 
-    res.status(201).json({
+    return res.status(201).json({
       success: true,
       message: "Driver Added Successfully",
       driverId: result.insertId
     });
-
   } catch (error) {
-
-    console.error(error);
-
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-
+    console.error("Add driver error:", error);
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ success: false, message: "Email already exists." });
+    }
+    return res.status(500).json({ success: false, message: "Failed to add driver." });
   }
-
 };
-
-// =====================================
-// UPDATE DRIVER
-// =====================================
 
 exports.updateDriver = async (req, res) => {
-
   try {
-
-    const {
-      name,
-      email,
-      phone
-    } = req.body;
-
-    await db.query(
-      `
-      UPDATE users
-      SET
-      name = ?,
-      email = ?,
-      phone = ?
-      WHERE id = ?
-      AND role = 'DRIVER'
-      `,
-      [
-        name,
-        email,
-        phone,
-        req.params.id
-      ]
+    const { name, email, phone } = req.body || {};
+    if (!name || !email || !phone) {
+      return res.status(400).json({ success: false, message: "Name, email and phone are required." });
+    }
+    const [result] = await db.query(
+      "UPDATE users SET name = ?, email = ?, phone = ? WHERE id = ? AND role = 'DRIVER'",
+      [name.trim(), email.trim().toLowerCase(), phone.trim(), req.params.id]
     );
-
-    res.status(200).json({
-      success: true,
-      message: "Driver Updated Successfully"
-    });
-
+    if (!result.affectedRows) {
+      return res.status(404).json({ success: false, message: "Driver not found." });
+    }
+    return res.status(200).json({ success: true, message: "Driver Updated Successfully" });
   } catch (error) {
-
-    console.error(error);
-
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-
+    console.error("Update driver error:", error);
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ success: false, message: "Email already exists." });
+    }
+    return res.status(500).json({ success: false, message: "Failed to update driver." });
   }
-
 };
 
-// =====================================
-// DELETE DRIVER
-// =====================================
-
 exports.deleteDriver = async (req, res) => {
-
   try {
-
-    await db.query(
-      `
-      DELETE FROM users
-      WHERE id = ?
-      AND role = 'DRIVER'
-      `,
+    const [result] = await db.query(
+      "DELETE FROM users WHERE id = ? AND role = 'DRIVER'",
       [req.params.id]
     );
-
-    res.status(200).json({
-      success: true,
-      message: "Driver Deleted Successfully"
-    });
-
+    if (!result.affectedRows) {
+      return res.status(404).json({ success: false, message: "Driver not found." });
+    }
+    return res.status(200).json({ success: true, message: "Driver Deleted Successfully" });
   } catch (error) {
-
-    console.error(error);
-
-    res.status(500).json({
-      success: false,
-      message: error.message
-    });
-
+    console.error("Delete driver error:", error);
+    return res.status(500).json({ success: false, message: "Failed to delete driver." });
   }
-
 };
