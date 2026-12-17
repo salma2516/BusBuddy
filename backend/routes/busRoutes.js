@@ -1,10 +1,12 @@
 const express = require("express");
 const router = express.Router();
 
-const busController =
-require("../controllers/busController");
+const busController = require("../controllers/busController");
+const { verifyToken, authorizeRoles } = require("../middleware/authMiddleware");
 
-router.get("/assigned", verifyToken, authorizeRoles("DRIVER"), busController.getAssignedBuses);\n\nrouter.get("/", busController.getBuses);
+router.get("/assigned", verifyToken, authorizeRoles("DRIVER"), busController.getAssignedBuses);
+
+router.get("/", busController.getBuses);
 
 router.post(
   "/add",
